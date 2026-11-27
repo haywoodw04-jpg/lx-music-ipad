@@ -3825,19 +3825,32 @@ RCT_REMAP_METHOD(openDocument, openDocument:(NSDictionary *)options resolver:(RC
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
   NSURL *pickedURL = urls.firstObject;
-  [controller dismissViewControllerAnimated:YES completion:nil];
+  RCTPromiseResolveBlock resolve = self.pickerResolve;
+  RCTPromiseRejectBlock reject = self.pickerReject;
+  NSString *configuredTargetPath = self.targetPath ?: @"";
 
   if (pickedURL == nil) {
-    [self rejectPickerWithCode:@"picker_empty" message:@"No document was selected" error:LXError(@"picker_empty", @"No document was selected")];
+    [self resetPickerState];
+    [controller dismissViewControllerAnimated:YES completion:^{
+      if (reject != nil) {
+        reject(@"picker_empty", @"No document was selected", LXError(@"picker_empty", @"No document was selected"));
+      }
+    }];
     return;
   }
 
   NSError *error = nil;
   BOOL startedAccessing = [pickedURL startAccessingSecurityScopedResource];
-  NSString *targetPath = LXPrepareImportedFilePath(self.targetPath ?: @"", pickedURL, &error);
+  NSString *targetPath = LXPrepareImportedFilePath(configuredTargetPath, pickedURL, &error);
   if (targetPath == nil) {
     if (startedAccessing) [pickedURL stopAccessingSecurityScopedResource];
-    [self rejectPickerWithCode:@"copy_target_failed" message:error.localizedDescription ?: @"Failed to prepare imported file path" error:error];
+    [self resetPickerState];
+    NSError *capturedError = error;
+    [controller dismissViewControllerAnimated:YES completion:^{
+      if (reject != nil) {
+        reject(@"copy_target_failed", capturedError.localizedDescription ?: @"Failed to prepare imported file path", capturedError);
+      }
+    }];
     return;
   }
 
@@ -3845,7 +3858,13 @@ RCT_REMAP_METHOD(openDocument, openDocument:(NSDictionary *)options resolver:(RC
   [fileManager removeItemAtPath:targetPath error:nil];
   if (![fileManager copyItemAtURL:pickedURL toURL:[NSURL fileURLWithPath:targetPath] error:&error]) {
     if (startedAccessing) [pickedURL stopAccessingSecurityScopedResource];
-    [self rejectPickerWithCode:@"copy_failed" message:error.localizedDescription ?: @"Failed to import selected file" error:error];
+    [self resetPickerState];
+    NSError *capturedError = error;
+    [controller dismissViewControllerAnimated:YES completion:^{
+      if (reject != nil) {
+        reject(@"copy_failed", capturedError.localizedDescription ?: @"Failed to import selected file", capturedError);
+      }
+    }];
     return;
   }
   if (startedAccessing) [pickedURL stopAccessingSecurityScopedResource];
@@ -3854,8 +3873,10 @@ RCT_REMAP_METHOD(openDocument, openDocument:(NSDictionary *)options resolver:(RC
   NSMutableDictionary *result = fileInfo != nil ? [fileInfo mutableCopy] : [NSMutableDictionary dictionary];
   if (result == nil) result = [NSMutableDictionary dictionary];
   result[@"data"] = targetPath;
-  if (self.pickerResolve != nil) self.pickerResolve(result);
   [self resetPickerState];
+  [controller dismissViewControllerAnimated:YES completion:^{
+    if (resolve != nil) resolve(result);
+  }];
 }
 
 @end
