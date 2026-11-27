@@ -1,5 +1,6 @@
-import TrackPlayer, { State } from 'react-native-track-player'
+import TrackPlayer, { IOSCategory, IOSCategoryMode, IOSCategoryOptions, State } from 'react-native-track-player'
 import { Platform } from 'react-native'
+import { setHandleAudioFocus } from '@/utils/nativeModules/utils'
 import { updateOptions, setVolume, setPlaybackRate, migratePlayerCache, destroy as destroyPlayer, getPosition } from './utils'
 import { getCurrentTrack, restoreTrack, updateMetaData } from './playList'
 import { isNativeFlacActive, restoreNativeFlacPlayback, snapshotNativeFlacPlayback } from './nativeFlac'
@@ -33,6 +34,9 @@ const initial = async({ volume, playRate, cacheSize, isHandleAudioFocus, isEnabl
   global.lx.playerStatus.isIniting = true
   console.log('Cache Size', cacheSize * 1024)
   await migratePlayerCache()
+  if (Platform.OS == 'ios') {
+    await setHandleAudioFocus(isHandleAudioFocus).catch(() => {})
+  }
   await TrackPlayer.setupPlayer({
     maxCacheSize: cacheSize * 1024,
     maxBuffer: 1000,
@@ -40,7 +44,18 @@ const initial = async({ volume, playRate, cacheSize, isHandleAudioFocus, isEnabl
     handleAudioFocus: isHandleAudioFocus,
     audioOffload: isEnableAudioOffload,
     autoUpdateMetadata: false,
+    ...(Platform.OS == 'ios'
+      ? {
+          iosCategory: IOSCategory.Playback,
+          iosCategoryMode: IOSCategoryMode.Default,
+          // Default (isHandleAudioFocus = true) MUST NOT include MixWithOthers so Lock Screen MPNowPlayingInfoCenter works.
+          iosCategoryOptions: isHandleAudioFocus ? [] : [IOSCategoryOptions.MixWithOthers],
+        }
+      : {}),
   })
+  if (Platform.OS == 'ios') {
+    await setHandleAudioFocus(isHandleAudioFocus).catch(() => {})
+  }
   global.lx.playerStatus.isInitialized = true
   global.lx.playerStatus.isIniting = false
   await updateOptions()

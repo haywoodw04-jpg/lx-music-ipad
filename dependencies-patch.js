@@ -183,6 +183,27 @@ public class RNTrackPlayer: RCTEventEmitter {
         let capabilities = capabilitiesStr.compactMap { Capability(rawValue: $0) }
 `,
       },
+      {
+        from: `        if #available(iOS 13.0, *) {
+            try? AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, policy: sessionCategory == .ambient ? .default : .longFormAudio, options: sessionCategoryOptions)
+        } else if #available(iOS 11.0, *) {
+            try? AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, policy: sessionCategory == .ambient ? .default : .longForm, options: sessionCategoryOptions)
+        } else {
+            try? AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, options: sessionCategoryOptions)
+        }
+`,
+        to: `        let allowMixWithOthers = sessionCategoryOptions.contains(.mixWithOthers)
+        if #available(iOS 13.0, *) {
+            let policy: AVAudioSession.RouteSharingPolicy = (sessionCategory == .ambient || allowMixWithOthers) ? .default : .longFormAudio
+            try? AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, policy: policy, options: sessionCategoryOptions)
+        } else if #available(iOS 11.0, *) {
+            let policy: AVAudioSession.RouteSharingPolicy = (sessionCategory == .ambient || allowMixWithOthers) ? .default : .longForm
+            try? AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, policy: policy, options: sessionCategoryOptions)
+        } else {
+            try? AVAudioSession.sharedInstance().setCategory(sessionCategory, mode: sessionCategoryMode, options: sessionCategoryOptions)
+        }
+`,
+      },
     ],
   },
   {

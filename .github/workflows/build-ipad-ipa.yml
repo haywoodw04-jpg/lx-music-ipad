@@ -1,0 +1,313 @@
+name: Build iPad Unsigned IPA
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag / IPA version suffix (e.g. v1.9.2-ipad.1; leave empty for package.json version)'
+        required: false
+        type: string
+      publish:
+        description: 'Publish unsigned IPA to GitHub Releases'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipad-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NO_FLIPPER: 1
+  IOS_SCHEME: LxMusicMobile
+  IOS_WORKSPACE: ios/LxMusicMobile.xcworkspace
+  IOS_BUNDLE_IDENTIFIER: cn.toside.music.mobile
+  DERIVED_DATA_PATH: build/DerivedData
+
+jobs:
+  build-ipad-ipa:
+    name: Build Unsigned iPad IPA (arm64)
+    runs-on: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Resolve version metadata & Xcode version
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(node -p "require('./package.json').version")
+          APP_BUILD_VERSION=$(node -p "require('./package.json').versionCode")
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            RELEASE_TAG="${{ inputs.tag }}"
+          else
+            RELEASE_TAG="v${APP_VERSION}-ipad.dev"
+          fi
+          XCODE_VERSION=$(xcodebuild -version | tr '\n' '-' | sed 's/[^a-zA-Z0-9._-]/-/g' | sed 's/-$//')
+          IPA_NAME="lx-music-ipad-${RELEASE_TAG}-unsigned.ipa"
+
+          {
+            echo "APP_VERSION=${APP_VERSION}"
+            echo "APP_BUILD_VERSION=${APP_BUILD_VERSION}"
+            echo "RELEASE_TAG=${RELEASE_TAG}"
+            echo "XCODE_VERSION=${XCODE_VERSION}"
+            echo "IPA_NAME=${IPA_NAME}"
+          } >> "$GITHUB_ENV"
+
+          echo "APP_VERSION=${APP_VERSION}"
+          echo "APP_BUILD_VERSION=${APP_BUILD_VERSION}"
+          echo "RELEASE_TAG=${RELEASE_TAG}"
+          echo "XCODE_VERSION=${XCODE_VERSION}"
+          echo "IPA_NAME=${IPA_NAME}"
+
+      - name: Setup Ruby & Bundler
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.2"
+          bundler-cache: true
+
+      - name: Install npm dependencies
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: Verify TypeScript on iPad-modified modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          TSC_OUT="$(npx tsc --noEmit 2>&1 || true)"
+          echo "$TSC_OUT"
+          if echo "$TSC_OUT" | grep -E '^(src/utils/tools\.ts|src/utils/pixelRatio\.ts|src/utils/nativeModules/utils\.ts|src/plugins/player/index\.ts|src/screens/Home/Views/Setting/settings/Player/IsHandleAudioFocus\.tsx)\('; then
+            echo "::error::TypeScript errors detected in iPad-modified source files!"
+            exit 1
+          fi
+          echo "TypeScript verification passed with 0 errors in iPad-modified files."
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios/Pods
+            ~/Library/Caches/CocoaPods
+          key: cocoapods-${{ runner.os }}-${{ env.XCODE_VERSION }}-${{ hashFiles('ios/Podfile.lock', 'ios/Podfile', 'package-lock.json') }}
+          restore-keys: |
+            cocoapods-${{ runner.os }}-${{ env.XCODE_VERSION }}-
+
+      - name: Install CocoaPods dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd ios
+          bundle exec pod install --repo-update
+
+      - name: Build unsigned arm64 iOS/iPadOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcodebuild \
+            -workspace "$IOS_WORKSPACE" \
+            -scheme "$IOS_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DERIVED_DATA_PATH" \
+            PRODUCT_BUNDLE_IDENTIFIER="$IOS_BUNDLE_IDENTIFIER" \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$APP_BUILD_VERSION" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            NODE_BINARY="$(which node)" \
+            clean build 2>&1 | tee build/xcodebuild.log
+
+      - name: Show first Xcode errors on failure
+        if: failure()
+        shell: bash
+        run: |
+          echo "===== Xcode errors ====="
+          grep -n -C 3 "error:" build/xcodebuild.log | head -120 || true
+
+      - name: Upload Xcode build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find "$DERIVED_DATA_PATH/Build/Products/Release-iphoneos" -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$APP_PATH"
+          rm -rf build/Payload "build/${IPA_NAME}"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (
+            cd build
+            zip -qry "${IPA_NAME}" Payload
+          )
+          ls -lh "build/${IPA_NAME}"
+
+      - name: Verify unsigned IPA contents and iPad assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA_PATH="build/${IPA_NAME}"
+          VERIFY_DIR="build/verify-ipa"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          unzip -q "$IPA_PATH" -d "$VERIFY_DIR"
+
+          APP_BUNDLE="$VERIFY_DIR/Payload/LxMusicMobile.app"
+          test -d "$APP_BUNDLE"
+          test -s "$APP_BUNDLE/main.jsbundle"
+
+          echo "=== Mach-O Architecture ==="
+          lipo -info "$APP_BUNDLE/LxMusicMobile"
+          lipo -info "$APP_BUNDLE/LxMusicMobile" | grep -q "arm64"
+
+          python3 - "$APP_BUNDLE" "$VERIFY_DIR/Payload" <<'PY'
+          import os
+          import plistlib
+          import sys
+
+          app_bundle = sys.argv[1]
+          payload_dir = sys.argv[2]
+          plist_path = os.path.join(app_bundle, "Info.plist")
+
+          with open(plist_path, "rb") as f:
+              info = plistlib.load(f)
+
+          device_family = info.get("UIDeviceFamily")
+          assert isinstance(device_family, list) and 1 in device_family and 2 in device_family, (
+              f"UIDeviceFamily must contain 1 and 2, got: {device_family!r}"
+          )
+
+          requires_fullscreen = info.get("UIRequiresFullScreen")
+          assert requires_fullscreen is False, (
+              f"UIRequiresFullScreen must be False, got: {requires_fullscreen!r}"
+          )
+
+          assert "NSLocationWhenInUseUsageDescription" not in info, (
+              "NSLocationWhenInUseUsageDescription must be removed from Info.plist"
+          )
+
+          ipad_orientations = set(info.get("UISupportedInterfaceOrientations~ipad") or [])
+          expected_orientations = {
+              "UIInterfaceOrientationPortrait",
+              "UIInterfaceOrientationPortraitUpsideDown",
+              "UIInterfaceOrientationLandscapeLeft",
+              "UIInterfaceOrientationLandscapeRight",
+          }
+          assert expected_orientations.issubset(ipad_orientations), (
+              f"UISupportedInterfaceOrientations~ipad incomplete: {ipad_orientations!r}"
+          )
+
+          bg_modes = info.get("UIBackgroundModes") or []
+          assert "audio" in bg_modes, f"UIBackgroundModes missing 'audio': {bg_modes!r}"
+          assert info.get("UIFileSharingEnabled") is True, (
+              f"UIFileSharingEnabled must be True, got: {info.get('UIFileSharingEnabled')!r}"
+          )
+
+          appex_found = []
+          codesig_found = []
+          provision_found = []
+          for root, dirs, files in os.walk(payload_dir):
+              for d in dirs:
+                  if d.endswith(".appex"):
+                      appex_found.append(os.path.join(root, d))
+                  if d == "_CodeSignature":
+                      codesig_found.append(os.path.join(root, d))
+              for fn in files:
+                  if fn == "embedded.mobileprovision":
+                      provision_found.append(os.path.join(root, fn))
+
+          assert len(appex_found) == 0, f"Unexpected .appex plugins found: {appex_found}"
+          assert len(codesig_found) == 0, f"Unexpected _CodeSignature found: {codesig_found}"
+          assert len(provision_found) == 0, f"Unexpected embedded.mobileprovision found: {provision_found}"
+
+          print("ALL IPA ASSERTIONS PASSED:")
+          print(f"  CFBundleIdentifier       = {info.get('CFBundleIdentifier')}")
+          print(f"  CFBundleShortVersionString = {info.get('CFBundleShortVersionString')}")
+          print(f"  CFBundleVersion          = {info.get('CFBundleVersion')}")
+          print(f"  MinimumOSVersion         = {info.get('MinimumOSVersion')}")
+          print(f"  UIDeviceFamily           = {device_family}")
+          print(f"  UIRequiresFullScreen     = {requires_fullscreen}")
+          print(f"  UIBackgroundModes        = {bg_modes}")
+          print(f"  UIFileSharingEnabled     = {info.get('UIFileSharingEnabled')}")
+          print(f"  .appex count             = {len(appex_found)}")
+          print(f"  _CodeSignature count     = {len(codesig_found)}")
+          print(f"  mobileprovision count    = {len(provision_found)}")
+          PY
+
+          IPA_BYTES=$(stat -f%z "$IPA_PATH")
+          IPA_SHA256=$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')
+          {
+            echo "IPA_BYTES=${IPA_BYTES}"
+            echo "IPA_SHA256=${IPA_SHA256}"
+          } >> "$GITHUB_ENV"
+
+          echo "IPA_BYTES=${IPA_BYTES}"
+          echo "IPA_SHA256=${IPA_SHA256}"
+
+          cat > build/release-notes.md <<EOF
+          ## LX Music iPad Edition (${RELEASE_TAG})
+
+          Unsigned arm64 IPA built from source on GitHub Actions (\`macos-15\`) for iPadOS / iOS sideloading (SideStore / AltStore / TrollStore).
+
+          ### Artifact Metadata
+          - **File**: \`${IPA_NAME}\`
+          - **Bundle ID**: \`${IOS_BUNDLE_IDENTIFIER}\`
+          - **Version (\`CFBundleShortVersionString\`)**: \`${APP_VERSION}\`
+          - **Build (\`CFBundleVersion\`)**: \`${APP_BUILD_VERSION}\`
+          - **MinimumOSVersion**: \`13.4\`
+          - **Size (bytes)**: \`${IPA_BYTES}\`
+          - **SHA-256**: \`${IPA_SHA256}\`
+
+          ### Key iPad Optimizations
+          - Native iPad full-screen & 4-orientation support (\`TARGETED_DEVICE_FAMILY = "1,2"\`, \`UIRequiresFullScreen = false\`) for Split View, Slide Over, and Stage Manager.
+          - Adaptive tablet layout (\`isHorizontalMode\`) and balanced tablet UI scaling (\`pixelRatio\`).
+          - Removed unused \`NSLocationWhenInUseUsageDescription\` permission key.
+          - Mapped \`player.isHandleAudioFocus\` to iOS \`AVAudioSession\` (default exclusive playback preserves Lock Screen \`MPNowPlayingInfoCenter\` controls; enables \`MixWithOthers\` only when disabled).
+          - iPad \`UIModalPresentationFormSheet\` document picker & safe hardware keyboard shortcuts (Space / Cmd+Left / Cmd+Right, disabled while typing in text inputs).
+          - Automated CI verification: \`UIDeviceFamily=[1,2]\`, \`UIRequiresFullScreen=false\`, 0 \`.appex\`, 0 \`_CodeSignature\`, 0 \`embedded.mobileprovision\`.
+
+          > This repository contains **no** bundled music sources, personal data, or signing certificates. Based on [lyswhut/lx-music-mobile](https://github.com/lyswhut/lx-music-mobile) and [fansa92/lx-music-mobile](https://github.com/fansa92/lx-music-mobile) under Apache-2.0.
+          EOF
+
+          cat build/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lx-music-ipad-${{ env.RELEASE_TAG }}-unsigned
+          path: build/${{ env.IPA_NAME }}
+
+      - name: Publish GitHub Release
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: LX Music iPad ${{ env.RELEASE_TAG }}
+          body_path: build/release-notes.md
+          prerelease: false
+          draft: false
+          overwrite: true
+          files: build/${{ env.IPA_NAME }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

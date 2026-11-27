@@ -16,6 +16,12 @@ export const exitApp = () => {
   if (typeof UtilsModule?.exitApp == 'function') UtilsModule.exitApp()
 }
 
+export const setHandleAudioFocus = async(handleAudioFocus: boolean): Promise<void> => {
+  if (typeof UtilsModule?.setHandleAudioFocus == 'function') {
+    await UtilsModule.setHandleAudioFocus(handleAudioFocus)
+  }
+}
+
 export const getSupportedAbis = async(): Promise<string[]> => {
   if (typeof UtilsModule?.getSupportedAbis == 'function') return UtilsModule.getSupportedAbis()
   return Platform.OS == 'ios' ? ['arm64'] : []

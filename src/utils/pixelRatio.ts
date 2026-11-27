@@ -5,7 +5,7 @@
  * width:375
  * height:667
  */
-import { PixelRatio } from 'react-native'
+import { Dimensions, PixelRatio, Platform } from 'react-native'
 import { windowSizeTools } from './windowSizeTools'
 
 // 高保真的宽度和高度
@@ -14,14 +14,16 @@ const designHeight = 667.0
 
 // 获取屏幕的dp
 const size = windowSizeTools.getSize()
+const fallbackSize = Dimensions.get('screen')
 // console.log('size', size)
-let screenW = size.width
-let screenH = size.height
+let screenW = size.width || fallbackSize.width
+let screenH = size.height || fallbackSize.height
 if (screenW > screenH) {
   const temp = screenW
   screenW = screenH
   screenH = temp
 }
+const isPad = (Platform.OS === 'ios' && Platform.isPad) || Math.min(screenW, screenH) >= 600
 let fontScale = PixelRatio.getFontScale()
 let pixelRatio = PixelRatio.get()
 // 根据dp获取屏幕的px
@@ -31,7 +33,10 @@ let screenPxH = PixelRatio.getPixelSizeForLayoutSize(screenH)
 
 const scaleW = screenPxW / designWidth
 const scaleH = screenPxH / designHeight
-const scale = Math.min(scaleW, scaleH, 3.1)
+// On iPad/tablets, cap effective scaling (scale / pixelRatio) at 1.12x so controls and spacing stay balanced.
+const maxScale = isPad ? 1.12 * pixelRatio : 3.1
+const scale = Math.min(scaleW, scaleH, maxScale)
+const maxTextScale = isPad ? 1.12 : 1.3
 // console.log(scale)
 
 /**
@@ -45,7 +50,7 @@ export function getTextSize(size: number) {
   let scaleWidth = screenW / designWidth
   let scaleHeight = screenH / designHeight
   // console.log(scaleWidth, scaleHeight)
-  let scale = Math.min(scaleWidth, scaleHeight, 1.3)
+  let scale = Math.min(scaleWidth, scaleHeight, maxTextScale)
   size = Math.floor(size * scale / fontScale)
   // console.log(size)
   return size

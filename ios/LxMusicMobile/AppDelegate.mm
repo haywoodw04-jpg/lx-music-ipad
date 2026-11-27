@@ -501,6 +501,36 @@ static NSString * const LXTrackPlayerLifecycleNotificationName = @"LXTrackPlayer
 static id LXTrackPlayerLifecycleObserver = nil;
 static NSString * const LXRemoteCommandNotificationName = @"LXRemoteCommand";
 static BOOL LXRemoteCommandHandlersInstalled = NO;
+static std::atomic<bool> LXHandleAudioFocus{true};
+
+static BOOL LXApplyAudioSessionCategory(NSError **error) {
+  AVAudioSession *session = [AVAudioSession sharedInstance];
+  if (LXHandleAudioFocus.load()) {
+    // Default (handleAudioFocus = true): take audio focus without MixWithOthers so
+    // Lock Screen MPNowPlayingInfoCenter controls and AirPlay 2 remain active.
+    if (@available(iOS 13.0, *)) {
+      return [session setCategory:AVAudioSessionCategoryPlayback
+                             mode:AVAudioSessionModeDefault
+               routeSharingPolicy:AVAudioSessionRouteSharingPolicyLongFormAudio
+                          options:0
+                            error:error];
+    }
+    return [session setCategory:AVAudioSessionCategoryPlayback error:error];
+  }
+
+  // Only enable MixWithOthers when the user explicitly turns off handleAudioFocus.
+  // Use RouteSharingPolicyDefault because LongFormAudio cannot be combined with MixWithOthers.
+  if (@available(iOS 13.0, *)) {
+    return [session setCategory:AVAudioSessionCategoryPlayback
+                           mode:AVAudioSessionModeDefault
+             routeSharingPolicy:AVAudioSessionRouteSharingPolicyDefault
+                        options:AVAudioSessionCategoryOptionMixWithOthers
+                          error:error];
+  }
+  return [session setCategory:AVAudioSessionCategoryPlayback
+                  withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                        error:error];
+}
 
 static void LXBeginReceivingRemoteControlEvents(void);
 static void LXEndReceivingRemoteControlEvents(void);
@@ -757,7 +787,7 @@ static void LXSetNowPlayingInfo(NSDictionary *metadata) {
   LXSetNowPlayingArtwork(artworkPath);
 }
 
-static UIViewController *LXTopViewController(void) {
+static UIWindow *LXActiveKeyWindow(void) {
   UIWindow *window = nil;
   if (@available(iOS 13.0, *)) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -781,6 +811,48 @@ static UIViewController *LXTopViewController(void) {
     }
   }
   if (window == nil) window = UIApplication.sharedApplication.windows.firstObject;
+  return window;
+}
+
+static UIView *LXFindFirstResponderInView(UIView *view) {
+  if (view == nil) return nil;
+  if (view.isFirstResponder) return view;
+  for (UIView *subview in view.subviews) {
+    UIView *responder = LXFindFirstResponderInView(subview);
+    if (responder != nil) return responder;
+  }
+  return nil;
+}
+
+static BOOL LXIsTextInputResponder(UIResponder *responder) {
+  if (responder == nil) return NO;
+  if ([responder isKindOfClass:[UITextField class]] ||
+      [responder isKindOfClass:[UITextView class]] ||
+      [responder conformsToProtocol:@protocol(UITextInput)]) {
+    return YES;
+  }
+  return NO;
+}
+
+static BOOL LXIsTextInputResponderActive(void) {
+  if (@available(iOS 13.0, *)) {
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+      if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+      UIWindowScene *windowScene = (UIWindowScene *)scene;
+      for (UIWindow *sceneWindow in windowScene.windows) {
+        if (sceneWindow.hidden) continue;
+        UIView *responder = LXFindFirstResponderInView(sceneWindow);
+        if (LXIsTextInputResponder(responder)) return YES;
+      }
+    }
+  }
+  UIWindow *keyWindow = LXActiveKeyWindow();
+  UIView *responder = LXFindFirstResponderInView(keyWindow);
+  return LXIsTextInputResponder(responder);
+}
+
+static UIViewController *LXTopViewController(void) {
+  UIWindow *window = LXActiveKeyWindow();
 
   UIViewController *controller = window.rootViewController;
   if (controller == nil) return nil;
@@ -2441,16 +2513,8 @@ RCT_EXPORT_MODULE();
 }
 
 - (BOOL)prepareAudioSession:(NSError **)error {
+  if (!LXApplyAudioSessionCategory(error)) return NO;
   AVAudioSession *session = [AVAudioSession sharedInstance];
-  if (@available(iOS 13.0, *)) {
-    if (![session setCategory:AVAudioSessionCategoryPlayback
-                      mode:AVAudioSessionModeDefault
-        routeSharingPolicy:AVAudioSessionRouteSharingPolicyLongFormAudio
-                   options:0
-                     error:error]) return NO;
-  } else {
-    if (![session setCategory:AVAudioSessionCategoryPlayback error:error]) return NO;
-  }
   if (![session setActive:YES error:error]) return NO;
   return YES;
 }
@@ -3730,7 +3794,17 @@ RCT_REMAP_METHOD(openDocument, openDocument:(NSDictionary *)options resolver:(RC
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:documentTypes inMode:UIDocumentPickerModeImport];
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
-    picker.modalPresentationStyle = UIModalPresentationFullScreen;
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) {
+      picker.modalPresentationStyle = UIModalPresentationFormSheet;
+      UIPopoverPresentationController *popover = picker.popoverPresentationController;
+      if (popover != nil && controller.view != nil) {
+        popover.sourceView = controller.view;
+        popover.sourceRect = CGRectMake(CGRectGetMidX(controller.view.bounds), CGRectGetMidY(controller.view.bounds), 1.0, 1.0);
+        popover.permittedArrowDirections = 0;
+      }
+    } else {
+      picker.modalPresentationStyle = UIModalPresentationFullScreen;
+    }
     self.pickerPresenting = YES;
     [controller presentViewController:picker animated:YES completion:^{
       self.pickerController = picker;
@@ -4478,6 +4552,16 @@ RCT_EXPORT_MODULE();
   });
 }
 
+RCT_REMAP_METHOD(setHandleAudioFocus, setHandleAudioFocus:(BOOL)handleAudioFocus resolver:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject) {
+  LXHandleAudioFocus.store(handleAudioFocus ? true : false);
+  NSError *error = nil;
+  if (!LXApplyAudioSessionCategory(&error)) {
+    reject(@"audio_session_config", error.localizedDescription ?: @"Failed to configure audio session", error);
+    return;
+  }
+  resolve(@(YES));
+}
+
 RCT_EXPORT_METHOD(exitApp) {
   dispatch_async(dispatch_get_main_queue(), ^{
     exit(0);
@@ -4569,6 +4653,25 @@ RCT_REMAP_METHOD(sha1, sha1:(NSString *)input resolver:(RCTPromiseResolveBlock)r
 
 @end
 
+static UIKeyCommand *LXCreateKeyCommand(NSString *title, NSString *input, UIKeyModifierFlags flags, SEL action) {
+  UIKeyCommand *command = [UIKeyCommand commandWithTitle:title
+                                                   image:nil
+                                                  action:action
+                                                   input:input
+                                           modifierFlags:flags
+                                            propertyList:nil];
+  if (@available(iOS 15.0, *)) {
+    command.wantsPriorityOverSystemBehavior = NO;
+  }
+  return command;
+}
+
+@interface AppDelegate ()
+- (void)lxHandleKeyCommandTogglePlayback:(UIKeyCommand *)command;
+- (void)lxHandleKeyCommandNextTrack:(UIKeyCommand *)command;
+- (void)lxHandleKeyCommandPreviousTrack:(UIKeyCommand *)command;
+@end
+
 @implementation AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
@@ -4579,6 +4682,42 @@ RCT_REMAP_METHOD(sha1, sha1:(NSString *)input resolver:(RCTPromiseResolveBlock)r
   self.initialProps = @{};
 
   return YES;
+}
+
+- (NSArray<UIKeyCommand *> *)keyCommands {
+  if (LXIsTextInputResponderActive()) return @[];
+  return @[
+    LXCreateKeyCommand(@"Play / Pause", @" ", 0, @selector(lxHandleKeyCommandTogglePlayback:)),
+    LXCreateKeyCommand(@"Next Track", UIKeyInputRightArrow, UIKeyModifierCommand, @selector(lxHandleKeyCommandNextTrack:)),
+    LXCreateKeyCommand(@"Previous Track", UIKeyInputLeftArrow, UIKeyModifierCommand, @selector(lxHandleKeyCommandPreviousTrack:)),
+  ];
+}
+
+- (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
+  if (action == @selector(lxHandleKeyCommandTogglePlayback:) ||
+      action == @selector(lxHandleKeyCommandNextTrack:) ||
+      action == @selector(lxHandleKeyCommandPreviousTrack:)) {
+    return !LXIsTextInputResponderActive();
+  }
+  return [super canPerformAction:action withSender:sender];
+}
+
+- (void)lxHandleKeyCommandTogglePlayback:(UIKeyCommand *)command {
+  (void)command;
+  if (LXIsTextInputResponderActive()) return;
+  LXPostRemoteCommandNotification(@"toggle", nil);
+}
+
+- (void)lxHandleKeyCommandNextTrack:(UIKeyCommand *)command {
+  (void)command;
+  if (LXIsTextInputResponderActive()) return;
+  LXPostRemoteCommandNotification(@"next", nil);
+}
+
+- (void)lxHandleKeyCommandPreviousTrack:(UIKeyCommand *)command {
+  (void)command;
+  if (LXIsTextInputResponderActive()) return;
+  LXPostRemoteCommandNotification(@"previous", nil);
 }
 
 - (NSArray<id<RCTBridgeModule>> *)extraModulesForBridge:(RCTBridge *)bridge {
